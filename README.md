@@ -1,268 +1,168 @@
 # EasyPay
 
-A TypeScript/JavaScript client to integrate payment services (Chapa, Telebirr, M-Pesa, CBE Birr) easily in web or Node.js applications. Supports inline payments, hosted payments, and automatic payment verification with retries.
+Use your own checkout to collect an Ethiopian mobile number, start a Chapa payment, and show its progress. A Node.js backend initiates direct charges and verifies the order. The customer approves a handset prompt or enters a provider-issued OTP in your checkout.
 
-### Installation
+[Documentation and checkout preview](https://easypay.kalu.dev)
 
-```bash
-npm install @realkal/easy-pay
-# or
-yarn add @realkal/easy-pay
-pnpm add @realkal/easy-pay
+The server and OTP examples below describe the upcoming major release. The published 1.x package uses the original API.
+
+```sh
+# Published 1.x SDK
+npm install @realkal/easy-pay@1
+
+# From a checkout of the SDK that includes src/server.ts
+pnpm install --frozen-lockfile
+pnpm run build
+npm pack
 ```
 
-### Importing
+To use the source preview in an application, install the generated tarball with `npm install /path/to/the-generated-package.tgz`.
+
+## Payment methods
+
+| `paymentType` | Customer experience | Entry point |
+| --- | --- | --- |
+| `telebirr`, `cbebirr`, `ebirr`, `mpesa` | Mobile provider approval | Server direct charge or public-key inline |
+| `awashbirr`, `yaya`, `boa_ussd` | Mobile provider approval | Server direct charge |
+| `amole` | Enter the OTP in your checkout | Server direct charge with an encryption key |
+| `chapa` | Open the returned Chapa checkout URL | Server hosted checkout |
+
+The direct-charge response determines which authorization step to display. Chapa describes Direct Charge as designed for physical stores and integrated ERP software. Confirm access for your merchant account before offering these methods in production. Enat Bank requires a separate portal window. Cards and other hosted methods are available through Chapa checkout according to the merchant account. [Direct charge](https://developer.chapa.co/charge/initiate-payments) · [Authorization](https://developer.chapa.co/charge/authorize-payments) · [Supported payments](https://developer.chapa.co/payment-methods)
+
+## Custom checkout
+
+### 1. Start the charge on your backend
+
+Import the server client from your Node.js backend. Keep the secret key and the optional OTP encryption key in server environment variables. The browser or mobile app submits an order ID, selected method and phone number to your authenticated backend.
+
+```ts
+import { easyPay } from "@realkal/easy-pay/server";
+
+const payments = new easyPay({
+  secretKey: process.env.CHAPA_SECRET_KEY!,
+  encryptionKey: process.env.CHAPA_ENCRYPTION_KEY,
+  paymentOptions: ["telebirr", "mpesa", "awashbirr", "yaya", "boa_ussd", "amole"],
+});
+
+// order is loaded by your backend for the authenticated customer.
+// Persist one unique merchant txRef per payment attempt before contacting Chapa.
+const result = await payments.createPayment({
+  txRef: order.txRef,
+  amount: order.totalETB,
+  paymentType: selectedMethod,
+  mobile: customerPhone,
+});
+```
+
+For `pending`, show the provider’s `result.message` as plain text, ask the customer to approve on their phone, and have your checkout check your backend for the order status. For `otp_required`, save `result.data` with the order on the backend and show an OTP field. For `unknown`, look up the existing attempt by its merchant reference before initiating another charge.
+
+### 2. Submit an OTP when requested
+
+Load the challenge saved for that customer and order. Accept only the OTP from the form. Keep it as a string to preserve leading zeros.
+
+```ts
+const result = await payments.authorizePayment({
+  ...order.savedChallenge,
+  otp: submittedOtp,
+});
+```
+
+The SDK encrypts the OTP and Chapa's request ID, when present, with the merchant encryption key. An accepted authorization returns `awaiting_verification`. [Chapa encryption](https://developer.chapa.co/charge/encryption)
+
+### 3. Verify and fulfill the order once
+
+Use the same backend verification logic for a signed webhook, a hosted callback, or your checkout's status request. Load the order and payment attempt from your database. Supply the amount, currency, and mode saved by the backend.
+
+```ts
+const result = await payments.verifyTransaction(order.txRef, {
+  amount: order.totalETB, // number or decimal string, e.g. "120.50"
+  currency: "ETB",
+  mode: order.paymentMode, // "test" or "live"
+});
+
+if (result.status === "verified") {
+  // Run the order transition and fulfillment event in one database transaction.
+  await recordVerifiedPayment(order.id, result.data);
+}
+```
+
+For example, `recordVerifiedPayment` can use the following PostgreSQL statement. Give the payment-attempt reference a unique constraint. The conditional update claims the order once, including when a webhook and a polling request arrive together. Deliver the queued event with the order ID as its idempotency key.
+
+```sql
+WITH paid AS (
+  UPDATE orders
+     SET payment_status = 'paid', provider_ref = $3
+   WHERE id = $1 AND tx_ref = $2 AND payment_status = 'pending'
+   RETURNING id
+)
+INSERT INTO fulfillment_outbox (order_id)
+SELECT id FROM paid;
+```
+
+Bind the order ID, verified merchant `txRef`, and verified `providerRef` to the three parameters. Keep price and currency fixed for the lifetime of each attempt. Repeated calls to `verifyTransaction` can return the same verified payment and invoke `onSuccess` again. The database transition owns fulfillment. [Chapa verification](https://developer.chapa.co/integrations/verify-payments) · [Webhook authentication and idempotency](https://developer.chapa.co/integrations/webhooks)
+
+## Hosted checkout
+
+```ts
+import { easyPay } from "@realkal/easy-pay/server";
+
+const payments = new easyPay({
+  secretKey: process.env.CHAPA_SECRET_KEY!,
+  callbackUrl: "https://shop.example/payments/callback",
+  returnUrl: "https://shop.example/orders",
+});
+
+const result = await payments.createPayment({
+  paymentType: "chapa",
+  txRef: order.txRef,
+  amount: order.totalETB,
+  customization: { title: "My shop" },
+  meta: { payment_reason: "Order payment" },
+});
+
+if (result.status === "checkout_created") {
+  // Return this URL to your frontend to open Chapa's hosted checkout.
+  const checkoutUrl = result.data.checkoutUrl;
+}
+```
+
+Hosted checkout sends JSON and supports optional email, first and last name, phone number, metadata, and customization. If your merchant category requires a phone, supply it. The SDK normalizes supported Ethiopian numbers to the ten-digit local format. Direct and inline requests forward supplied metadata and customization as form fields. Chapa documents receipt and checkout customization for hosted checkout. [Hosted checkout](https://developer.chapa.co/integrations/accept-payments)
+
+## Browser and mobile inline checkout
 
 ```ts
 import { easyPay } from "@realkal/easy-pay";
-```
 
----
-
-### Client Configuration (`easyPay`)
-
-| Option           | Type       | Required | Default                                                                 | Description                                   |
-| ---------------- | ---------- | -------- | ----------------------------------------------------------------------- | --------------------------------------------- |
-| `publicKey`      | `string`   | ✅        | -                                                                       | Chapa public key                              |
-| `secretKey`      | `string`   | ❌        | -                                                                       | Chapa secret key, required for Chapa payments and transaction verification |
-| `paymentOptions` | `string[]` | ❌        | ```["telebirr", "cbebirr", "ebirr", "mpesa",   "chapa"]``` | Allowed payment methods                       |
-| `callbackUrl`    | `string`   | ❌        | -                                                                       | URL to receive server-side callback           |
-| `returnUrl`      | `string`   | ❌        | -                                                                       | URL to redirect after payment                 |
-| `generateRefId`  | `() => string` | ❌    | Random `nanoid(10)`                                                     | Custom transaction reference generator        |
-| `onSuccess`      | `(paymentInfo: any) => void` | ❌ | `() => {}`                                                           | Callback after successful payment             |
-| `onFailure`      | `(error: string) => void`    | ❌ | `() => {}`                                                           | Callback after failed payment                 |
-| `maxRetry`       | `number`   | ❌        | 3                                                                       | Max retries for pending payments              |
-| `retryDelay`     | `number`   | ❌        | 3                                                                       | Delay between retries in seconds              |
-
-### Payment Properties (`CreatePaymentProps`)
-
-| Property        | Type                                                       | Required | Description                                               |
-| --------------- | ---------------------------------------------------------- | -------- | --------------------------------------------------------- |
-| `mobile`        | `string`                                                   | ✅        | User phone number, validated per payment type             |
-| `paymentType`   | `"telebirr" \| "cbebirr" \| "ebirr" \| "mpesa" \| "chapa"` | ✅        | Payment method                                            |
-| `amount`        | `number`                                                   | ✅        | Payment amount (minimum 1)                                |
-| `txRef`         | `string`                                                   | ❌        | Optional transaction reference, auto-generated if missing |
-| `email`         | `string`                                                   | ❌        | Customer email                                            |
-| `first_name`    | `string`                                                   | ❌        | Customer first name                                       |
-| `last_name`     | `string`                                                   | ❌        | Customer last name                                        |
-| `customization` | `object`                                                   | ❌        | Payment UI customization options                          |
-| `meta`          | `Record<string, any>`                                      | ❌        | Extra metadata attached to the payment                    |
-
-**Customization example:**
-
-```ts
-customization: {
-  logo?: string;
-  title?: string;
-  description?: string;
-}
-```
-
-**Meta example:**
-
-```ts
-meta: {
-  userId: "123",
-  campaignId: "456",
-  note: "Special instructions"
-}
-```
-
----
-
-## Usage Examples (Updated for `EasyPayResponse`)
-
-### 1. Basic Chapa Payment
-
-```ts
-const easyPayClient = new easyPay({
-  publicKey: "CHAPUBK-xxxxxxxx",
-  secretKey: "CHASECK-xxxxxxxx",
+const inline = new easyPay({ publicKey: chapaPublicKey, maxRetry: 3, retryDelay: 3 });
+const result = await inline.createPayment({
+  paymentType: "telebirr", amount: order.totalETB, mobile: customerPhone, txRef: order.txRef,
 });
-
-const result = await easyPayClient.createPayment({
-  mobile: "0900123456",
-  amount: 500,
-  paymentType: "chapa",
-  first_name: "John",
-  last_name: "Doe",
-  email: "johndoe@example.com",
-});
-
-if (result.success) {
-  console.log("Payment initiated successfully:", result.data);
-} else {
-  console.error("Payment failed:", result.message);
-}
 ```
 
+Use a reference issued by your backend. Inline checkout polls the public-key endpoint. When the provider reports success, the SDK returns `awaiting_verification`. Ask your backend to verify the order. A polling timeout returns `pending` with both references. Resume polling with `inline.verifyPayment(providerRef, method, txRef)`. [Chapa Inline security guidance](https://developer.chapa.co/integrations/inline-js)
 
-### 2. Payment with Customization
+## Results and migration from 1.x
 
-```ts
-const result = await easyPayClient.createPayment({
-  mobile: "0700123456",
-  amount: 300,
-  paymentType: "mpesa",
-  customization: {
-    logo: "https://example.com/logo.png",
-    title: "Donation",
-    description: "Support our cause",
-  },
-});
+| `result.status` | Meaning |
+| --- | --- |
+| `checkout_created` | Open `data.checkoutUrl` for hosted checkout. |
+| `otp_required` | Save the challenge server-side and prompt for an OTP. |
+| `pending` | The payment is still waiting for confirmation. |
+| `awaiting_verification` | Authorization or inline polling completed. Verify on the backend. |
+| `verified` | Server verification matched the stored order. This is the only result with `success: true`. |
+| `failed` | The provider reported a failed or cancelled payment. |
+| `unknown` | A transport or transient provider error left the outcome uncertain. Reconcile the existing reference. |
+| `error` | The operation failed validation, configuration, lookup, or verification checks. Inspect `message`. |
 
-if (result.success) {
-  console.log("Payment initiated successfully:", result.data);
-} else {
-  console.error("Payment failed:", result.message);
-}
-```
+- Switch on `result.status` in existing `createPayment` callers. Hosted initialization and public-key callbacks no longer signal settlement.
+- Pass stored expectations as the second argument to `verifyTransaction(txRef, expected)`. Verified data includes `amount`, `currency`, `mode`, `createdAt`, the merchant `txRef` and the separate Chapa `providerRef`.
+- The root Node import remains available. A Node client with a secret key uses the Direct Charge API for mobile payments. A public-key-only client retains the original four inline methods. Deploy browser and native clients with the public key only.
+- `paymentOptions` restricts initiation and inline or OTP authorization. An explicit `txRef` takes precedence over `generateRefId()`. The default generates a Nano ID. `maxRetry` counts inline polling attempts, and `retryDelay` is in seconds.
+- `onSuccess` runs only after backend verification. `onFailure` reports a failed payment or SDK operation. Pending and unknown outcomes retain the reference for reconciliation. Callback exceptions propagate to the caller.
 
+## Tests
 
-### 3. Payment with Metadata
-
-```ts
-const result = await easyPayClient.createPayment({
-  mobile: "0900123456",
-  amount: 200,
-  paymentType: "telebirr",
-  meta: {
-    campaignId: "CAMPAIGN123",
-    userId: "USER456",
-    notes: "Priority user",
-  },
-});
-
-if (result.success) {
-  console.log("Payment initiated successfully:", result.data);
-} else {
-  console.error("Payment failed:", result.message);
-}
-```
-
-
-### 4. Payment with Custom `txRef`
-
-```ts
-const result = await easyPayClient.createPayment({
-  mobile: "0900123456",
-  amount: 1000,
-  paymentType: "chapa",
-  txRef: "CUSTOM_REF_123",
-  meta: { orderId: "ORDER789" },
-});
-
-if (result.success) {
-  console.log("Payment initiated successfully:", result.data);
-} else {
-  console.error("Payment failed:", result.message);
-}
-```
-
-
-### 5. Full Example (All Options)
-
-```ts
-const easyPayClient = new easyPay({
-  publicKey: "CHAPUBK-xxxxxxxx",
-  secretKey: "CHASECK-xxxxxxxx",
-  callbackUrl: "https://example.com/callback",
-  returnUrl: "https://example.com/return",
-  maxRetry: 5,
-  retryDelay: 5,
-  onSuccess: (paymentInfo) => console.log("Payment succeeded:", paymentInfo),
-  onFailure: (error) => console.log("Payment failed:", error),
-});
-
-const paymentResult = await easyPayClient.createPayment({
-  mobile: "0900123456",
-  amount: 750,
-  paymentType: "telebirr",
-  first_name: "John",
-  last_name: "Doe",
-  email: "john.doe@gmail.com",
-  customization: {
-    logo: "https://example.com/logo.png",
-    title: "Charity Donation",
-    description: "Support our campaign",
-  },
-  meta: {
-    userId: "USER123",
-    campaignId: "CAMPAIGN456",
-    note: "VIP user",
-  },
-});
-
-if (paymentResult.success) {
-  console.log("Payment data:", paymentResult.data);
-} else {
-  console.error("Payment error:", paymentResult.message);
-}
-```
-
-### 6. Verify Transaction Server-Side (New)
-
-You can verify any Chapa transaction server-side using `verifyTransaction` with the `secretKey`.
-
-```ts
-const transactionResult = await easyPayClient.verifyTransaction("TX_REF_123");
-
-if (transactionResult.success) {
-  console.log("Transaction verified successfully:", transactionResult.data);
-} else {
-  console.error("Transaction verification failed:", transactionResult.message);
-}
-```
-
----
-
-## Payment Verification
-
-```ts
-const verification = await easyPayClient.verifyPayment("TX_REF_123", "chapa");
-
-if (verification.success) {
-  console.log("Payment verified successfully:", verification.data);
-} else {
-  console.error("Payment verification failed:", verification.message);
-}
-```
-
-* Automatically retries if the payment is pending.
-* Calls `onSuccess` or `onFailure` callbacks automatically.
-* Retry behavior is configurable via `maxRetry` and `retryDelay`.
-
-
-### Return Type (`EasyPayResponse`)
-
-```ts
-type EasyPayResponse = {
-  success: boolean;
-  message: string;
-  data?: {
-    checkoutUrl?: string; // For Chapa hosted
-    txRef?: string;       // For mobile money
-    amount?: string;
-    status?: string;
-    createdAt?: string;
-  } | null;
-};
-```
-
-* Both `createPayment`, `verifyPayment`, and `verifyTransaction` now always return `EasyPayResponse`.
-* `message` is always a string.
-* `data` is either a populated object or `null`.
-
----
-
-## Notes
-
-* Supports multiple payment methods in the same configuration.
-* Chapa payments and transaction verification require `secretKey`; others do not.
-* Inline payments automatically verify transactions.
-* Hosted payments return a `checkout_url`.
-* Return types are fully type-safe and consistent.
-
+Run `npm test` to build the package and exercise hosted, direct, OTP, inline, and verification flows with mocked Chapa responses. Run `npm run lint` for TypeScript checks. Chapa provides test-mode numbers for supported providers. [Chapa test numbers](https://developer.chapa.co/test/testing-mobile)
 
 ## License
 
