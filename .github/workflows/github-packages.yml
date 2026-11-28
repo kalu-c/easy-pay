@@ -1,0 +1,70 @@
+name: Publish to GitHub Packages
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published stable GitHub release tag (e.g. v2.0.0)
+        required: true
+        type: string
+
+concurrency:
+  group: github-packages-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: ${{ !github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://npm.pkg.github.com
+          scope: '@kalu-c'
+
+      - name: Prepare the published npm artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease \
+            --jq '(.isDraft or .isPrerelease) == false' | grep -qx true
+          version="${TAG#v}"
+          npm pack "@realkal/easy-pay@$version" --registry=https://registry.npmjs.org --ignore-scripts
+          tar -xzf "realkal-easy-pay-$version.tgz"
+          cd package
+          test "$(node -p 'require("./package.json").name')" = "@realkal/easy-pay"
+          test "$(node -p 'require("./package.json").version')" = "$version"
+          npm pkg set 'name=@kalu-c/easy-pay' "repository.url=https://github.com/$GITHUB_REPOSITORY.git"
+
+      - name: Publish and verify the GitHub package
+        env:
+          NODE_AUTH_TOKEN: ${{ github.token }}
+        run: |
+          spec="@kalu-c/easy-pay@${TAG#v}"
+          if ! npm view "$spec" version --prefer-online >/dev/null; then
+            dist_tag=latest
+            upstream_latest=$(npm view @realkal/easy-pay dist-tags.latest --registry=https://registry.npmjs.org)
+            if [[ "$upstream_latest" != "${TAG#v}" ]]; then dist_tag="release-${TAG#v}"; fi
+            (cd package && npm publish --registry=https://npm.pkg.github.com --tag "$dist_tag" --access public --ignore-scripts)
+          fi
+          mkdir downloaded
+          cd downloaded
+          npm pack "$spec" --prefer-online --ignore-scripts --fetch-retries=4
+          tar -xzf "kalu-c-easy-pay-${TAG#v}.tgz"
+          diff -r ../package/dist package/dist
+
+      - name: Report package visibility and repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "/users/${GITHUB_REPOSITORY_OWNER}/packages/npm/easy-pay" \
+            --jq '{visibility,repository:.repository.full_name,html_url}'
