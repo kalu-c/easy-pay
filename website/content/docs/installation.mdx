@@ -1,0 +1,45 @@
+---
+title: Installation
+description: Install the published SDK or build the preview that adds server-side direct charges.
+---
+## Published 1.x package
+
+```sh
+npm install @realkal/easy-pay@1
+```
+
+The 1.x package uses the original root entry point. Its release documentation is on [npm](https://www.npmjs.com/package/@realkal/easy-pay).
+
+## Build the source preview
+
+The server entry point, OTP authorization and verification contract in these guides are part of the upcoming major release. From an SDK source checkout containing `src/server.ts`, build and package the library with Node.js and pnpm.
+
+```sh
+pnpm install --frozen-lockfile
+pnpm run build
+npm pack
+```
+
+In your application's directory, install the tarball printed by `npm pack`.
+
+```sh
+npm install /path/to/the-generated-package.tgz
+```
+
+## Configure your backend
+
+```ts
+import { easyPay } from "@realkal/easy-pay/server";
+
+export const payments = new easyPay({
+  secretKey: process.env.CHAPA_SECRET_KEY!,
+  encryptionKey: process.env.CHAPA_ENCRYPTION_KEY, // for OTP
+  paymentOptions: ["telebirr", "mpesa", "amole"],
+});
+```
+
+Keep both secrets in server environment variables. Use Chapa test credentials while developing. Get the encryption key from your Chapa dashboard when enabling Amole. [Chapa test numbers](https://developer.chapa.co/test/testing-mobile)
+
+## Migrate from 1.x
+
+Switch checkout callers on `result.status`. Use `checkout_created` to open hosted checkout, and `pending` or `otp_required` to display the next step. Pass your saved order expectations to `verifyTransaction`. Only this server check can trigger `onSuccess`. [Result types](/docs/api-reference/)
