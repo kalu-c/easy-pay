@@ -1,198 +1,175 @@
-import z from "zod"
+import z from "zod";
 
-const PaymentOptions = z.enum([
-	"telebirr",
-	"cbebirr",
-	"ebirr",
-	"mpesa",
-	"chapa"
-])
+export const inlineMethods = ["telebirr", "cbebirr", "ebirr", "mpesa"] as const;
+export const directMethods = [
+  ...inlineMethods,
+  "awashbirr",
+  "yaya",
+  "boa_ussd",
+  "amole",
+] as const;
+export const paymentMethods = [...directMethods, "chapa"] as const;
+export type DirectMethod = (typeof directMethods)[number];
+export type PaymentMethod = (typeof paymentMethods)[number];
 
-export const easyPaySchema = z.object({
-	publicKey: z.string().min(8).regex(/^CHAPUBK.*$/, {
-		error: "String must start with 'CHAPUBK'"
-	}),
-	secretKey: z.string().min(8).regex(/^CHASECK.*$/, {
-		error: "String must start with 'CHASECK'"
-	}).optional(),
-	paymentOptions: z.array(PaymentOptions).default([
-		"telebirr",
-		"cbebirr",
-		"ebirr",
-		"mpesa",
-		"chapa"
-	]).optional(),
-	generateRefId: z.function({
-		input: [],
-		output: z.string()
-	})
-		.optional(),
-	callbackUrl: z.url().optional(),
-	returnUrl: z.url().optional(),
-	onSuccess: z.function({
-		input: [
-			z.union([
-				z.object({
-					amount: z.string(),
-					txRef: z.string(),
-					createdAt: z.string(),
-				}).optional(),
-				z.object({
-					message: z.string(),
-					status: z.string(),
-					data: z.object({
-						checkout_url: z.string(),
-					}).nullable(),
-				}).optional(),
-			]),
-		],
-		output: z.void()
-	}).optional(),
-	onFailure: z.function({
-		input: [z.string().optional()],
-		output: z.void()
-	}).optional(),
-	maxRetry: z.number().default(3).optional(),
-	retryDelay: z.number().default(3).optional()
-	// verifyPaymentOnSuccess: z.boolean().default(true).optional()
-})
+export const transactionRef = z.string().trim().min(3);
+const phone = z
+  .string()
+  .transform((value) => value.replace(/\s/g, ""))
+  .pipe(
+    z
+      .string()
+      .regex(
+        /^(?:\+?251|0)?[79]\d{8}$/,
+        "Enter a valid Ethiopian mobile number"
+      )
+  )
+  .transform((value) => "0" + value.slice(-9));
 
-export const createPaymentSchema = z.object({
-	mobile: z
-		.string()
-		.refine((val) => {
-			const cleaned = val.replace(/\s|\+/g, "");
-			return /^(251\d{9}|0\d{9}|9\d{8}|7\d{8})$/.test(cleaned);
-		}, {
-			message: "Please enter a valid Phone Number.",
-		}),
-	paymentType: PaymentOptions,
-	amount: z.number().min(1, "Minimum amount must be at least 1"),
-	txRef: z.string().min(3, "txRef must be at least 3 characters long").optional(),
-	email: z.email().optional(),
-	first_name: z.string().optional(),
-	last_name: z.string().optional(),
-	customization: z.object({
-		logo: z.url().optional(),
-		title: z.string().optional(),
-		description: z.string().optional()
-	}).optional(),
-	meta: z.record(z.string(), z.any()).optional()
-}).refine((data) => {
-	const cleaned = data.mobile.replace(/\s|\+/g, "");
+const decimalString = z
+  .string()
+  .regex(
+    /^\d+(?:\.\d{1,2})?$/,
+    "Enter an amount with at most two decimal places"
+  );
+const decimalAmount = z
+  .union([z.string(), z.number()])
+  .transform(String)
+  .pipe(decimalString);
 
-	if (data.paymentType === "telebirr") {
-		return /^(2519\d{8}|09\d{8}|9\d{8})$/.test(cleaned);
-	}
+// Comparing decimal strings keeps exact ETB cents even for provider string amounts.
+export function minorUnits(amount: string): bigint {
+  const [whole, fraction = ""] = amount.split(".");
+  return BigInt(whole!) * 100n + BigInt(fraction.padEnd(2, "0"));
+}
 
-	if (data.paymentType === "mpesa") {
-		return /^(2517\d{8}|07\d{8}|7\d{8})$/.test(cleaned);
-	}
-
-	return true;
-}, {
-	message: "Please enter a valid phone number for the selected payment method.",
-	path: ["mobile"]
+export const expectedPayment = z.object({
+  amount: decimalAmount.pipe(
+    z
+      .string()
+      .refine((value) => minorUnits(value) > 0n, "Amount must be positive")
+  ),
+  currency: z.enum(["ETB", "USD"]),
+  mode: z.enum(["test", "live"]),
 });
+export type ExpectedPayment = z.input<typeof expectedPayment>;
 
+export const createPaymentSchema = z
+  .object({
+    mobile: phone.optional(),
+    paymentType: z.enum(paymentMethods),
+    amount: z.number().min(1).transform(String).pipe(decimalString),
+    txRef: transactionRef.optional(),
+    email: z.email().optional(),
+    first_name: z.string().optional(),
+    last_name: z.string().optional(),
+    customization: z
+      .object({
+        logo: z.url().optional(),
+        title: z.string().optional(),
+        description: z.string().optional(),
+      })
+      .optional(),
+    meta: z.record(z.string(), z.unknown()).optional(),
+  })
+  .superRefine(({ paymentType, mobile, amount }, ctx) => {
+    if (
+      (paymentType !== "chapa" && !mobile) ||
+      (paymentType === "telebirr" && !mobile?.startsWith("09")) ||
+      (paymentType === "mpesa" && !mobile?.startsWith("07"))
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["mobile"],
+        message: "Enter a valid phone number for this payment method",
+      });
+    }
+    if (paymentType === "mpesa" && Number(amount) < 20) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["amount"],
+        message: "M-Pesa requires at least 20 ETB",
+      });
+    }
+  });
+export type CreatePaymentProps = z.input<typeof createPaymentSchema>;
+export type Payment = z.output<typeof createPaymentSchema> & { txRef: string };
 
-export type EasyPaymentProps = z.infer<typeof easyPaySchema>
-export type CreatePaymentProps = z.infer<typeof createPaymentSchema>
-
-export type InitiatePaymentResponse = {
-	message: string,
-	status: string,
-	data: {
-		auth_type: "ussd",
-		requestID: string,
-		meta: {
-			message: "Payment successfully initiated with telebirr",
-			status: string,
-			ref_id: string,
-			payment_status: string
-		},
-		mode: string
-	}
-}
-
-export type PaymentData = {
-	amount: string;
-	mobile: string;
-	currency: "ETB";
-	payment_method: "telebirr" | "cbebirr" | "ebirr" | "mpesa" | "chapa";
-	tx_ref: string;
-	/** @deprecated Not yet supported by Chapa */
-	email?: string;
-	/** @deprecated Not yet supported by Chapa */
-	first_name?: string;
-	/** @deprecated Not yet supported by Chapa */
-	last_name?: string;
-	/** @deprecated Not yet supported by Chapa */
-	customization?: {
-		logo?: string | undefined;
-		title?: string | undefined;
-		description?: string | undefined;
-	} | undefined;
-	/** @deprecated Not yet supported by Chapa */
-	meta?: Record<string, any> | undefined;
-}
-
-export type VerifyPaymentResponse = {
-	message: string,
-	trx_ref: string,
-	processor_id: string | null,
-	data?: {
-		amount: string,
-		charge: string,
-		status: string,
-		created_at: string,
-	},
-	status: string,
-}
-
-export type VerifyTransactionResponse = {
-	message: string
-	status: "success" | "failed"
-	data: {
-		first_name: string,
-		last_name: string,
-		email: string,
-		currency: string,
-		amount: number,
-		charge: number,
-		mode: string,
-		method: string,
-		type?: string,
-		status: string,
-		reference: string,
-		tx_ref: string,
-		customization: {
-			title?: string,
-			description?: string,
-			logo?: string
-		} | null,
-		meta: any | null,
-		created_at: string,
-		updated_at: string
-	} | null
-}
-
-export type PaymentWithChapaResponse = {
-	message: string,
-	status: "success" | "failed",
-	data?: {
-		checkout_url: string,
-	},
-}
-
-export type EasyPayResponse = {
-	success: boolean;
-	message: string;
-	data?: {
-		checkoutUrl?: string; // For Chapa hosted
-		txRef?: string;       // For mobile money
-		amount?: string;
-		status?: string;
-		createdAt?: string;
-	} | null;
+export const verifiedDetails = z.object({
+  tx_ref: z.string().min(1),
+  reference: z.string().min(1),
+  amount: decimalAmount,
+  currency: z.enum(["ETB", "USD"]),
+  mode: z.enum(["test", "live"]),
+  status: z.literal("success"),
+  created_at: z.string().min(1),
+});
+export type VerifiedPayment = {
+  status: "verified";
+  txRef: string;
+  providerRef: string;
+  amount: string;
+  currency: "ETB" | "USD";
+  mode: "test" | "live";
+  createdAt: string;
 };
+
+export type PaymentRefs = { txRef?: string; providerRef?: string };
+export type OtpChallenge = {
+  txRef: string;
+  providerRef: string;
+  paymentType: DirectMethod;
+  requestId?: string;
+};
+
+type Outcome<S extends string, D> = {
+  success: S extends "verified" ? true : false;
+  status: S;
+  message: string;
+  data: D;
+};
+export type EasyPayResponse =
+  | Outcome<"verified", VerifiedPayment>
+  | Outcome<
+      "checkout_created",
+      { status: "checkout_created"; txRef: string; checkoutUrl: string }
+    >
+  | Outcome<"otp_required", OtpChallenge & { status: "otp_required" }>
+  | Outcome<"pending", PaymentRefs & { status: "pending" }>
+  | Outcome<
+      "awaiting_verification",
+      PaymentRefs & { status: "awaiting_verification" }
+    >
+  | Outcome<"unknown", PaymentRefs & { status: "unknown" }>
+  | Outcome<"failed" | "error", PaymentRefs | null>;
+
+const clientOptions = z.object({
+  publicKey: z
+    .string()
+    .regex(/^CHAPUBK.+$/)
+    .optional(),
+  paymentOptions: z.array(z.enum(paymentMethods)).optional(),
+  generateRefId: z.function({ input: [], output: z.string() }).optional(),
+  callbackUrl: z.url().optional(),
+  returnUrl: z.url().optional(),
+  maxRetry: z.number().int().min(1).optional(),
+  retryDelay: z.number().nonnegative().optional(),
+});
+export const secretKeySchema = z.string().regex(/^CHASECK.+$/);
+type Callbacks = {
+  onSuccess?: (details: VerifiedPayment) => void;
+  onFailure?: (message: string) => void;
+};
+export type PublicPaymentProps = z.input<typeof clientOptions> &
+  Callbacks & { publicKey: string };
+export type EasyPaymentProps = z.input<typeof clientOptions> &
+  Callbacks & { secretKey?: string; encryptionKey?: string };
+export { clientOptions };
+
+export const otpAuthorization = z.object({
+  txRef: transactionRef,
+  providerRef: z.string().min(1),
+  paymentType: z.enum(directMethods),
+  requestId: z.string().min(1).optional(),
+  otp: z.string().regex(/^\d+$/, "Enter the OTP as digits"),
+});

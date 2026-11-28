@@ -1,299 +1,240 @@
+import axios from "axios";
+import { nanoid } from "nanoid";
 import z from "zod";
 import {
-	CreatePaymentProps,
-	createPaymentSchema,
-	InitiatePaymentResponse,
-	PaymentData,
-	PaymentWithChapaResponse,
-	easyPaySchema,
-	VerifyPaymentResponse,
-	type EasyPaymentProps,
-	EasyPayResponse,
-	VerifyTransactionResponse
+  clientOptions,
+  createPaymentSchema,
+  inlineMethods,
+  transactionRef,
+  type CreatePaymentProps,
+  type EasyPaymentProps,
+  type EasyPayResponse,
+  type Payment,
+  type PaymentMethod,
+  type PaymentRefs,
 } from "../types/index";
-import { nanoid } from "nanoid";
-import axios from "axios";
 
-export class easyPay {
-	private options: EasyPaymentProps;
-	public isLoading: boolean = false;
-	public error: string | undefined;
+const inlineUrl = "https://inline.chapaservices.net/v1/inline";
+export const apiUrl = "https://api.chapa.co/v1";
 
-	private chapaUrl = "https://inline.chapaservices.net/v1/inline/charge";
-	// private chapaHostedUrl = "https://api.chapa.co/v1/hosted/pay";
-	private chapaVerifyUrl = "https://inline.chapaservices.net/v1/inline/validate";
-	private chapaVerifyTransactionUrl = "https://api.chapa.co/v1/transaction/verify"
-	private chapaAcceptPaymentUrl = "https://api.chapa.co/v1/transaction/initialize";
+export function requestConfig(key: string) {
+  return { headers: { Authorization: `Bearer ${key}` }, timeout: 30_000 };
+}
 
-	private paymentOption:
-		| "telebirr"
-		| "cbebirr"
-		| "ebirr"
-		| "mpesa"
-		| "chapa";
+export function chargeForm(payment: Payment) {
+  const form = new FormData();
+  form.append("amount", payment.amount);
+  form.append("currency", "ETB");
+  form.append("tx_ref", payment.txRef);
+  form.append("mobile", payment.mobile!);
+  for (const field of ["email", "first_name", "last_name"] as const) {
+    if (payment[field] !== undefined) form.append(field, payment[field]);
+  }
+  for (const field of ["customization", "meta"] as const) {
+    if (payment[field] !== undefined)
+      form.append(field, JSON.stringify(payment[field]));
+  }
+  return form;
+}
 
-	constructor(options: EasyPaymentProps) {
-		const result = easyPaySchema.safeParse(options);
+export function pending(
+  refs: PaymentRefs,
+  message = "Payment is pending"
+): EasyPayResponse {
+  return {
+    success: false,
+    status: "pending",
+    message,
+    data: { ...refs, status: "pending" },
+  };
+}
 
-		if (!result.success) {
-			throw new Error(z.prettifyError(result.error));
-		}
+export function awaitingVerification(refs: PaymentRefs): EasyPayResponse {
+  return {
+    success: false,
+    status: "awaiting_verification",
+    message: "Verify the order on the server",
+    data: { ...refs, status: "awaiting_verification" },
+  };
+}
 
-		this.options = {
-			...result.data,
-			paymentOptions: result.data.paymentOptions ?? ["telebirr", "cbebirr", "ebirr", "mpesa", "chapa"],
-			generateRefId: result.data.generateRefId ?? (() => nanoid(10)),
-			onSuccess: result.data.onSuccess ?? (() => { }),
-			onFailure: result.data.onFailure ?? (() => { })
-		};
+export function failed(message: string, refs: PaymentRefs): EasyPayResponse {
+  return { success: false, status: "failed", message, data: refs };
+}
 
-		this.paymentOption = this.options.paymentOptions![0] ?? "chapa";
-	}
+export abstract class PaymentClient {
+  protected readonly options: Omit<
+    EasyPaymentProps,
+    "secretKey" | "encryptionKey"
+  >;
+  private activeRequests = 0;
+  public error: string | undefined;
 
-	// ------------------ PUBLIC METHODS ------------------
+  protected constructor(
+    options: Omit<EasyPaymentProps, "secretKey" | "encryptionKey">
+  ) {
+    this.options = {
+      ...clientOptions.parse(options),
+      onSuccess: options.onSuccess,
+      onFailure: options.onFailure,
+    };
+  }
 
-	async createPayment(paymentOptions: CreatePaymentProps): Promise<EasyPayResponse> {
-		this.isLoading = true;
-		try {
-			const validatedData = this.validateSchema(createPaymentSchema, paymentOptions, "Payment validation failed");
-			if (!validatedData) {
-				return { success: false, message: this.error ?? "Payment validation failed", data: null };
-			}
+  get isLoading() {
+    return this.activeRequests > 0;
+  }
 
-			const paymentData: PaymentData = {
-				amount: validatedData.amount.toString(),
-				mobile: validatedData.mobile,
-				currency: "ETB",
-				payment_method: validatedData.paymentType ?? "telebirr",
-				tx_ref: validatedData.txRef ?? this.generateRefId(),
-				email: validatedData.email,
-				first_name: validatedData.first_name,
-				last_name: validatedData.last_name
-			};
+  generateRefId(size = 10) {
+    return nanoid(size);
+  }
 
-			const response = await this.initiatePayment(paymentData);
-			return response;
-		} catch (error: any) {
-			return this.handleError("Error while creating payment", error);
-		} finally {
-			this.isLoading = false;
-		}
-	}
+  protected checkMethod(method: PaymentMethod) {
+    if (
+      this.options.paymentOptions &&
+      !this.options.paymentOptions.includes(method)
+    ) {
+      throw new Error("Payment method is disabled");
+    }
+  }
 
-	async verifyPayment(refId: string, paymentMethod: string): Promise<EasyPayResponse> {
-		this.isLoading = true;
-		try {
-			let isVerified = false;
-			let retries = 0;
-			const maxRetry = this.options.maxRetry ?? 3;
-			const retryDelay = (this.options.retryDelay ?? 3) * 1000;
+  // Call application callbacks after classifying the outcome. A callback exception
+  // must never turn a verified payment into a provider failure.
+  protected async run(
+    refs: PaymentRefs,
+    operation: () => Promise<EasyPayResponse>
+  ): Promise<EasyPayResponse> {
+    this.activeRequests++;
+    try {
+      let result: EasyPayResponse;
+      try {
+        result = await operation();
+      } catch (error) {
+        if (
+          axios.isAxiosError(error) &&
+          (!error.response ||
+            error.response.status >= 500 ||
+            error.response.status === 408 ||
+            error.response.status === 429)
+        ) {
+          result = {
+            success: false,
+            status: "unknown",
+            message:
+              "Payment status is unknown. Check the existing transaction reference.",
+            data: { ...refs, status: "unknown" },
+          };
+        } else {
+          const message =
+            error instanceof z.ZodError
+              ? z.prettifyError(error)
+              : error instanceof Error
+              ? error.message
+              : "Payment request failed";
+          result = {
+            success: false,
+            status: "error",
+            message,
+            data: Object.keys(refs).length ? refs : null,
+          };
+        }
+      }
+      this.error =
+        result.status === "failed" || result.status === "error"
+          ? result.message
+          : undefined;
+      if (result.status === "verified")
+        await this.options.onSuccess?.(result.data);
+      if (result.status === "failed" || result.status === "error")
+        await this.options.onFailure?.(result.message);
+      return result;
+    } finally {
+      this.activeRequests--;
+    }
+  }
 
-			while (!isVerified && retries < maxRetry) {
-				const verifyFormData = new FormData();
-				verifyFormData.append("reference", refId);
-				verifyFormData.append("payment_method", paymentMethod);
+  async createPayment(input: CreatePaymentProps): Promise<EasyPayResponse> {
+    const refs: PaymentRefs = {};
+    return this.run(refs, async () => {
+      const payment = createPaymentSchema.parse(input);
+      this.checkMethod(payment.paymentType);
+      const txRef = transactionRef.parse(
+        payment.txRef ?? this.options.generateRefId?.() ?? this.generateRefId()
+      );
+      refs.txRef = txRef;
+      return this.initiate({ ...payment, txRef }, refs);
+    });
+  }
 
-				const verifyResponse = await this.post<VerifyPaymentResponse>(this.chapaVerifyUrl, verifyFormData, {
-					Authorization: `Bearer ${this.options.publicKey}`
-				});
+  protected async initiate(
+    payment: Payment,
+    refs: PaymentRefs
+  ): Promise<EasyPayResponse> {
+    const method = z.enum(inlineMethods).safeParse(payment.paymentType);
+    const key = this.options.publicKey;
+    if (!method.success || !key)
+      throw new Error(
+        "This payment method requires a server client with a secret key"
+      );
+    const form = chargeForm(payment);
+    form.append("payment_method", method.data);
+    const { data } = await axios.post(
+      `${inlineUrl}/charge`,
+      form,
+      requestConfig(key)
+    );
+    if (data?.status !== "success")
+      throw new Error("Chapa could not initiate the inline payment");
+    refs.providerRef = z.string().min(1).parse(data.data?.meta?.ref_id);
+    return this.pollInline(refs.providerRef, method.data, key, refs);
+  }
 
-				if (verifyResponse.data?.status === "success") {
-					isVerified = true;
-					this.error = undefined;
-					this.options.onSuccess?.({
-						amount: verifyResponse.data!.amount,
-						txRef: verifyResponse.trx_ref,
-						createdAt: verifyResponse.data!.created_at
-					});
-					return {
-						success: true,
-						message: "Payment verified successfully",
-						data: {
-							amount: verifyResponse.data!.amount,
-							txRef: verifyResponse.trx_ref,
-							createdAt: verifyResponse.data!.created_at,
-							status: verifyResponse.data?.status
-						}
-					};
-				}
+  async verifyPayment(
+    refId: string,
+    paymentMethod: string,
+    txRef?: string
+  ): Promise<EasyPayResponse> {
+    const refs: PaymentRefs = { providerRef: refId };
+    return this.run(refs, async () => {
+      const method = z.enum(inlineMethods).parse(paymentMethod);
+      this.checkMethod(method);
+      z.string().min(1).parse(refId);
+      if (txRef !== undefined) refs.txRef = transactionRef.parse(txRef);
+      if (!this.options.publicKey)
+        throw new Error("Inline polling requires a public key");
+      return this.pollInline(refId, method, this.options.publicKey, refs);
+    });
+  }
 
-				if (verifyResponse.data?.status !== "pending") {
-					return this.handleError(`Payment verification failed: ${verifyResponse.message}`);
-				}
-
-				retries++;
-
-				if (retries < maxRetry) {
-					await this.delay(retryDelay);
-				}
-			}
-
-			return this.handleError("Payment verification timed out");
-		} catch (error: any) {
-			return this.handleError("Error during payment verification", error);
-		} finally {
-			this.isLoading = false;
-		}
-	}
-
-	async verifyTransaction(refId: string): Promise<EasyPayResponse> {
-		this.isLoading = true;
-		try {
-			const verifyResponse = await this.get<VerifyTransactionResponse>(`${this.chapaVerifyTransactionUrl}/${refId}`, {
-				Authorization: `Bearer ${this.options.secretKey}`
-			})
-
-			if (verifyResponse.status === "success") {
-				this.options.onSuccess?.({
-					amount: verifyResponse.data!.amount.toString(),
-					txRef: verifyResponse.data!.tx_ref,
-					createdAt: verifyResponse.data!.created_at
-				});
-				return {
-					success: true,
-					message: "Payment verified successfully",
-					data: {
-						amount: verifyResponse.data!.amount.toString(),
-						txRef: verifyResponse.data?.reference,
-						createdAt: verifyResponse.data!.created_at,
-						status: verifyResponse.status
-					}
-				};
-			}
-
-			if (verifyResponse.status === "failed") {
-				return this.handleError(
-					`Transaction verification failed: ${verifyResponse.message ?? "Unknown error"}`
-				);
-			}
-
-			return this.handleError(
-				`Transaction verification returned unexpected status: ${verifyResponse.status}`
-			);
-		} catch (error: any) {
-			return this.handleError("Error during transaction verification", error);
-		} finally {
-			this.isLoading = false;
-		}
-	}
-
-	// ------------------ PRIVATE METHODS ------------------
-
-	private async initiatePayment(paymentData: PaymentData): Promise<EasyPayResponse> {
-		try {
-			this.paymentOption = paymentData.payment_method ?? this.options.paymentOptions![0];
-
-			if (this.paymentOption === "chapa") {
-				const chapaResponse = await this.submitChapa(paymentData);
-				return chapaResponse;
-			}
-
-			const formData = new FormData();
-			for (const [key, value] of Object.entries(paymentData)) {
-				if (value !== undefined && value !== null) {
-					formData.append(key, typeof value === "object" ? JSON.stringify(value) : value.toString());
-				}
-			}
-
-			const initiatePaymentResponse = await this.post<InitiatePaymentResponse>(this.chapaUrl, formData, {
-				Authorization: `Bearer ${this.options.publicKey}`
-			});
-
-			if (initiatePaymentResponse.status !== "success") {
-				return this.handleError(`Transaction initiation failed: ${initiatePaymentResponse.message}`);
-			}
-
-			const refId = initiatePaymentResponse.data.meta.ref_id;
-			return await this.verifyPayment(refId, paymentData.payment_method);
-		} catch (error: any) {
-			return this.handleError("Error during transaction", error);
-		}
-	}
-
-
-	private async submitChapa(paymentData: PaymentData): Promise<EasyPayResponse> {
-		if (!this.options.secretKey) {
-			return this.handleError("Cannot initiate Chapa payment: Secret key is missing");
-		}
-
-		const fields: Record<string, string> = {
-			public_key: this.options.publicKey,
-			tx_ref: paymentData.tx_ref,
-			amount: paymentData.amount,
-			currency: paymentData.currency,
-			first_name: paymentData.first_name ?? "",
-			last_name: paymentData.last_name ?? "",
-			email: paymentData.email ?? "",
-			phone_number: paymentData.mobile,
-			...(this.options.callbackUrl && { callback_url: this.options.callbackUrl }),
-			...(this.options.returnUrl && { return_url: this.options.returnUrl }),
-			...(paymentData.customization && { customization: JSON.stringify(paymentData.customization) }),
-			...(paymentData.meta && { meta: JSON.stringify(paymentData.meta) })
-		};
-
-		const formData = new FormData();
-		for (const [key, value] of Object.entries(fields)) {
-			formData.append(key, value);
-		}
-
-		const data = await this.post<PaymentWithChapaResponse>(this.chapaAcceptPaymentUrl, formData, {
-			Authorization: `Bearer ${this.options.secretKey}`
-		});
-
-		if (data.status !== "success") {
-			return this.handleError(`Chapa payment initiation failed: ${data.message}`);
-		}
-
-		this.options.onSuccess?.({ message: data.message, status: data.status, data: data.data ?? null });
-		return {
-			success: true,
-			message: data.message,
-			data: {
-				checkoutUrl: data.data?.checkout_url,
-				status: data.status
-			}
-		};
-	}
-
-	private async post<T>(url: string, data: any, headers?: Record<string, string>) {
-		try {
-			const response = await axios.post<T>(url, data, { headers });
-			return response.data;
-		} catch (error: any) {
-			throw new Error(error?.message ?? "Unknown axios error");
-		}
-	}
-
-	private async get<T>(url: string, headers?: Record<string, string>) {
-		try {
-			const response = await axios.get<T>(url, { headers });
-			return response.data;
-		} catch (error: any) {
-			throw new Error(error?.message ?? "Unknown axios error");
-		}
-	}
-
-	private delay(ms: number) {
-		return new Promise((resolve) => setTimeout(resolve, ms));
-	}
-
-	private handleError(message: string, originalError?: any): EasyPayResponse {
-		const fullMessage = originalError ? `${message}: ${originalError?.message ?? originalError}` : message;
-		this.error = fullMessage;
-		this.options.onFailure?.(fullMessage);
-		return { success: false, message: fullMessage, data: null };
-	}
-
-	private validateSchema<T>(schema: z.ZodSchema<T>, data: unknown, errorMessage?: string): T | undefined {
-		const result = schema.safeParse(data);
-		if (!result.success) {
-			this.handleError(errorMessage ?? "Validation failed", z.prettifyError(result.error));
-			return undefined;
-		}
-		return result.data;
-	}
-
-	generateRefId(size?: number) {
-		return nanoid(size ?? 10);
-	}
+  private async pollInline(
+    refId: string,
+    method: string,
+    key: string,
+    refs: PaymentRefs
+  ): Promise<EasyPayResponse> {
+    const attempts = this.options.maxRetry ?? 3;
+    const form = new FormData();
+    form.append("reference", refId);
+    form.append("payment_method", method);
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      const { data } = await axios.post(
+        `${inlineUrl}/validate`,
+        form,
+        requestConfig(key)
+      );
+      const status = data?.data?.status;
+      if (status === "success" && data.status === "success") {
+        return awaitingVerification(refs);
+      }
+      if (status === "failed" || status === "cancelled")
+        return failed("Inline payment failed", refs);
+      if (status !== "pending")
+        throw new Error("Unexpected inline verification response");
+      if (attempt + 1 < attempts) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, (this.options.retryDelay ?? 3) * 1000)
+        );
+      }
+    }
+    return pending(refs);
+  }
 }
