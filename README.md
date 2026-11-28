@@ -4,19 +4,11 @@ Use your own checkout to collect an Ethiopian mobile number, start a Chapa payme
 
 [Documentation and checkout preview](https://easypay.kalu.dev)
 
-The server and OTP examples below describe the upcoming major release. The published 1.x package uses the original API.
+Install the 2.x SDK for direct charges, OTP authorization and server-side order verification.
 
 ```sh
-# Published 1.x SDK
-npm install @realkal/easy-pay@1
-
-# From a checkout of the SDK that includes src/server.ts
-pnpm install --frozen-lockfile
-pnpm run build
-npm pack
+npm install @realkal/easy-pay@2
 ```
-
-To use the source preview in an application, install the generated tarball with `npm install /path/to/the-generated-package.tgz`.
 
 ## Payment methods
 

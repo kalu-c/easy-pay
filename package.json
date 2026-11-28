@@ -1,7 +1,7 @@
 {
   "name": "@realkal/easy-pay",
-  "version": "1.2.3",
-  "description": "",
+  "version": "2.0.0",
+  "description": "A TypeScript SDK for Chapa direct charges, hosted checkout, OTP authorization, and server-side payment verification.",
   "type": "module",
   "main": "./dist/server.cjs",
   "module": "./dist/server.js",
@@ -112,5 +112,6 @@
         "dist/server.d.ts"
       ]
     }
-  }
+  },
+  "homepage": "https://easypay.kalu.dev"
 }
