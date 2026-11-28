@@ -1,30 +1,14 @@
 ---
 title: Installation
-description: Install the published SDK or build the preview that adds server-side direct charges.
+description: Install EasyPay 2.x and configure your backend for Chapa payments.
 ---
-## Published 1.x package
+## Install the SDK
 
 ```sh
-npm install @realkal/easy-pay@1
+npm install @realkal/easy-pay@2
 ```
 
-The 1.x package uses the original root entry point. Its release documentation is on [npm](https://www.npmjs.com/package/@realkal/easy-pay).
-
-## Build the source preview
-
-The server entry point, OTP authorization and verification contract in these guides are part of the upcoming major release. From an SDK source checkout containing `src/server.ts`, build and package the library with Node.js and pnpm.
-
-```sh
-pnpm install --frozen-lockfile
-pnpm run build
-npm pack
-```
-
-In your application's directory, install the tarball printed by `npm pack`.
-
-```sh
-npm install /path/to/the-generated-package.tgz
-```
+Version 2 includes server-side direct charges, OTP authorization and order verification. Import the server client from `@realkal/easy-pay/server`. Browser and mobile apps use the public-key client from `@realkal/easy-pay`. [Package on npm](https://www.npmjs.com/package/@realkal/easy-pay)
 
 ## Configure your backend
 

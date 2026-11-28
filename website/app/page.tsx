@@ -36,10 +36,10 @@ export default function Home() {
 				<div className="hero-content">
 					<Link
 						className="version-link"
-						href="/docs/installation/#build-the-source-preview"
+						href="/docs/installation/#install-the-sdk"
 					>
 						<span className="version-dot" />
-						SDK preview <span aria-hidden="true">/</span> Direct payments{" "}
+						SDK 2.0 <span aria-hidden="true">/</span> Direct payments{" "}
 						<ArrowRight size={13} />
 					</Link>
 					<h1>

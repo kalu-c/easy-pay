@@ -9,7 +9,7 @@ export const guides = [
     slug: "installation",
     title: "Installation",
     group: "Getting started",
-    terms: "npm setup source preview keys",
+    terms: "npm setup install migration keys",
   },
   {
     slug: "direct-payments",
